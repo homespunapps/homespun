@@ -1,4 +1,4 @@
-<!-- homespun skill v1.6.99 -->
+<!-- homespun skill v1.6.100 -->
 
 # homespun (MCP)
 

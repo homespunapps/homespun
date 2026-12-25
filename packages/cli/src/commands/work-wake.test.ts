@@ -400,3 +400,71 @@ describe("openWakeSocket: when it cannot connect", () => {
     }
   });
 });
+
+describe("openWakeSocket: one failure schedules one retry", () => {
+  // THE BUG. A socket that fails to connect reports twice, `error` and then `close`, and
+  // each report scheduled its own reconnect. So every failed round doubled the number of
+  // attempts, and when the relay came back all of them connected. A worker left running
+  // through an outage was found with 1,635 open sockets and thousands of DNS lookups a
+  // minute, enough for the local resolver to refuse it, which kept the outage going.
+
+  it("makes one attempt per backoff step while the relay is unreachable", async () => {
+    refuseUpgrade = true;
+    const spy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    const handle = openWakeSocket(opts(), "hs_key", base(), () => {});
+    try {
+      // Attempts are due at 0 s and 1 s, and the next one at 3 s. With the bug the first
+      // failure alone scheduled two, at 1 s and 2 s. The window ends between 2 s and 3 s
+      // on purpose: a longer one can hold the same count for both.
+      await settle(2500);
+      expect(upgradePaths).toHaveLength(2);
+    } finally {
+      handle.close();
+      spy.mockRestore();
+    }
+  });
+
+  it("ends an outage with ONE socket, not one per attempt it made", async () => {
+    refuseUpgrade = true;
+    const spy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    const handle = openWakeSocket(opts(), "hs_key", base(), () => {});
+    try {
+      // The relay is back before the first retry is due. With the bug two retries are
+      // already waiting, and both connect.
+      await settle(500);
+      refuseUpgrade = false;
+      await settle(2500);
+      expect(live).toHaveLength(1);
+      const said = spy.mock.calls.map((c) => String(c[0])).join("");
+      expect(said).toMatch(/reconnected/);
+    } finally {
+      handle.close();
+      spy.mockRestore();
+    }
+  });
+
+  it("does not open a second socket because of a bad frame on a live one", async () => {
+    // A frame the worker cannot use is reported, but the socket it arrived on is still
+    // open. Reconnecting for it left the old socket behind with nothing to close it.
+    const spy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    const handle = openWakeSocket(opts(), "hs_key", base(), () => {});
+    try {
+      await settle();
+      live[0]!.send("this is not json");
+      await settle(1500);
+      expect(upgradePaths).toHaveLength(1);
+      const said = spy.mock.calls.map((c) => String(c[0])).join("");
+      expect(said).toMatch(/failed to parse/);
+      expect(said).not.toMatch(/wake socket lost/);
+    } finally {
+      handle.close();
+      spy.mockRestore();
+    }
+  });
+});

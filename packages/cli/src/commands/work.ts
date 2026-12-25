@@ -516,7 +516,9 @@ export function openWakeSocket(
 
   const connect = (): void => {
     if (closed) return;
-    handle = openWorkerStream(
+    /** Why this socket failed, kept for its `close`, which follows and has no reason. */
+    let cause: string | null = null;
+    const stream = openWorkerStream(
       { baseUrl: base, apiKey },
       {
         onHello: ({ push }) => {
@@ -551,15 +553,29 @@ export function openWakeSocket(
           }
           onAssign?.(task as Envelope);
         },
+        // ONLY `close` RECONNECTS. A socket that cannot connect reports twice, `error`
+        // and then `close`, and scheduling on both doubled the number of attempts with
+        // every failed round. Nothing capped it, and once the relay was back every one of
+        // those attempts became a live socket. `close` comes exactly once per socket.
         onClose: ({ code, reason }) =>
-          scheduleReconnect(`closed ${code}${reason ? ": " + reason : ""}`),
+          scheduleReconnect(
+            cause ?? `closed ${code}${reason ? ": " + reason : ""}`,
+          ),
         // The error is REPORTED, not swallowed. Discarding it is what made the
         // original URL bug take three guesses to find: every failure looked
         // identical from the outside.
-        onError: (err) =>
-          scheduleReconnect(err instanceof Error ? err.message : String(err)),
+        onError: (err) => {
+          const why = err instanceof Error ? err.message : String(err);
+          // Still open means a frame this worker could not use, not a lost socket.
+          if (stream.socket.readyState === stream.socket.OPEN) {
+            warn(`ignoring a bad frame on the wake socket (${why})`);
+            return;
+          }
+          cause = why;
+        },
       },
     );
+    handle = stream;
   };
 
   const scheduleReconnect = (why: string): void => {
